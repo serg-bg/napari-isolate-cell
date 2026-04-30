@@ -161,3 +161,98 @@ def test_isolate_widget(make_napari_viewer, synthetic_volume):
     # Test that clicking the button doesn't raise errors
     # (actual click simulation would require more complex mocking)
     widget.call_button.clicked.emit()
+
+
+# ---------------------------------------------------------------------------
+# Configurable label-set tests
+#
+# Verifies that callers using a non-default label scheme (e.g. MANTIS:
+# {1=dendrite_edge, 2=dendrite_core, 3=soma}) get correct isolation that
+# preserves original label values in the output.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mantis_synthetic_volume():
+    """Synthetic volume using MANTIS labels: 1=dendrite_edge, 2=dendrite_core, 3=soma."""
+    vol = np.zeros((20, 20, 20), dtype=np.uint16)
+
+    # Soma core (label 3) at the center
+    vol[8:12, 8:12, 8:12] = 3
+
+    # Dendrite cores (label 2) extending from the soma along three axes
+    vol[10, 10, 12:18] = 2
+    vol[10, 12:18, 10] = 2
+    vol[12:18, 10, 10] = 2
+
+    # Dendrite edges (label 1) wrapping a portion of the cores
+    vol[10, 11, 12:18] = 1
+    vol[11, 12:18, 10] = 1
+
+    # Disconnected soma + disconnected dendrite to confirm exclusion
+    vol[3:5, 3:5, 3:5] = 3
+    vol[15:18, 15:18, 15:18] = 2
+
+    return vol
+
+
+def test_isolate_arbor_mantis_labels(mantis_synthetic_volume):
+    """Isolate using {soma=3, dendrite=1,2}; output preserves original {1, 2, 3} labels."""
+    soma_xyz = (10, 10, 10)
+    isolated = isolate_arbor(
+        mantis_synthetic_volume,
+        soma_xyz,
+        close_radius=1,
+        soma_labels=(3,),
+        dendrite_labels=(1, 2),
+    )
+
+    # Output preserves shape and dtype of the input volume (no implicit downcast to uint8).
+    assert isolated.shape == mantis_synthetic_volume.shape
+    assert isolated.dtype == mantis_synthetic_volume.dtype
+
+    # All three foreground labels survive in the isolated component.
+    unique_labels = set(np.unique(isolated).tolist())
+    assert unique_labels == {0, 1, 2, 3}
+
+    # Connected soma voxel kept as label 3 (not collapsed to 2).
+    assert isolated[10, 10, 10] == 3
+
+    # Connected dendrite cores kept as label 2.
+    assert isolated[10, 10, 15] == 2
+    assert isolated[15, 10, 10] == 2
+
+    # Connected dendrite edges kept as label 1.
+    assert isolated[10, 11, 15] == 1
+
+    # Disconnected components excluded.
+    assert isolated[4, 4, 4] == 0   # disconnected soma
+    assert isolated[16, 16, 16] == 0  # disconnected dendrite
+
+
+def test_skeletonize_swc_mantis_labels(mantis_synthetic_volume, tmp_path):
+    """Skeletonize a MANTIS-labelled isolation with custom label sets; SWC has content."""
+    soma_xyz = (10, 10, 10)
+    isolated = isolate_arbor(
+        mantis_synthetic_volume,
+        soma_xyz,
+        close_radius=1,
+        soma_labels=(3,),
+        dendrite_labels=(1, 2),
+    )
+
+    swc_path = tmp_path / "test_skeleton_mantis.swc"
+    skeletonize_swc(
+        isolated,
+        str(swc_path),
+        dust_threshold=10,
+        soma_labels=(3,),
+        dendrite_labels=(1, 2),
+    )
+
+    assert swc_path.exists()
+    data_lines = [
+        line for line in swc_path.read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert len(data_lines) > 0

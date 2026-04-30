@@ -1,78 +1,105 @@
+from pathlib import Path
+from typing import Iterable
+
+import networkx as nx
 import numpy as np
-from skimage.measure import label as cc_label
 from scipy.ndimage import binary_closing
+from skimage.measure import label as cc_label
 from skimage.morphology import ball
+
 try:
-    # Available in scikit-image >=0.19
     from skimage.morphology import skeletonize_3d
 except ImportError:
-    # Older versions keep it in a private submodule
-    try:
-        from skimage.morphology._skeletonize_3d import skeletonize_3d  # type: ignore
-    except ImportError:
-        # skimage >=0.25 removed skeletonize_3d; use generic skeletonize
-        from skimage.morphology import skeletonize as _skel_generic
+    # scikit-image >=0.25 removed skeletonize_3d; modern skeletonize handles 3D natively.
+    from skimage.morphology import skeletonize as skeletonize_3d
 
-        def skeletonize_3d(vol):  # type: ignore
-            """Wrapper for skimage.morphology.skeletonize compatible with 3‑D volumes."""
-            if vol.ndim != 3:
-                raise ValueError("Expected 3‑D volume for skeletonization, got shape %s" % (vol.shape,))
-            return _skel_generic(vol)
-        import warnings
+def isolate_arbor(
+    vol: np.ndarray,
+    soma_xyz: tuple[int, int, int],
+    close_radius: int = 1,
+    soma_labels: Iterable[int] = (2,),
+    dendrite_labels: Iterable[int] = (1,),
+) -> np.ndarray:
+    """Return label volume containing only the connected component containing ``soma_xyz``.
 
-        warnings.warn(
-            "scikit‑image >=0.25 removed skeletonize_3d; falling back to skeletonize, "
-            "which may be slower for large volumes.",
-            RuntimeWarning,
-        )
-import networkx as nx
-from pathlib import Path
+    The returned volume preserves ``vol``'s dtype and original label values for all
+    voxels inside the chosen component; everything else is ``0``.
 
-def isolate_arbor(vol: np.ndarray, soma_xyz: tuple[int, int, int], close_radius: int = 1) -> np.ndarray:
-    """Return uint8 label volume containing only the clicked cell."""
-    # Ensure soma_xyz is within bounds
+    The parameter is named ``soma_xyz`` for historical reasons, but clicks on dendrite
+    voxels work identically — the function returns whichever connected component
+    contains the click.
+
+    Parameters
+    ----------
+    vol : np.ndarray
+        Label volume. Foreground is anything in ``soma_labels`` or ``dendrite_labels``;
+        all other values are treated as background.
+    soma_xyz : tuple[int, int, int]
+        Click coordinates (Z, Y, X).
+    close_radius : int, default 1
+        Morphological closing radius applied to the foreground mask before
+        connected-component labeling. ``0`` disables closing.
+    soma_labels : Iterable[int], default ``(2,)``
+        Label values that count as soma.
+    dendrite_labels : Iterable[int], default ``(1,)``
+        Label values that count as dendrite.
+    """
     if not all(0 <= soma_xyz[i] < vol.shape[i] for i in range(3)):
         raise ValueError(f"Clicked coordinates {soma_xyz} are outside the volume dimensions {vol.shape}")
 
-    candidate = (vol == 1) | (vol == 2)
+    soma_set = set(soma_labels)
+    dendrite_set = set(dendrite_labels)
+    foreground_set = soma_set | dendrite_set
+
+    foreground_mask = np.isin(vol, list(foreground_set))
+    candidate = foreground_mask
     if close_radius > 0:
         candidate = binary_closing(candidate, structure=ball(close_radius))
 
-    comps = cc_label(candidate, connectivity=3) # Use connectivity=3 for 3D
-    
+    comps = cc_label(candidate, connectivity=3)  # connectivity=3 for 3D
+
     cid = comps[soma_xyz]
     if cid == 0:
-        original_label = vol[soma_xyz]
-        if original_label == 1 or original_label == 2:
-             print(f"Warning: Clicked voxel {soma_xyz} had label {original_label} but was not found after processing. It might be too small or disconnected after morphological closing.")
-             coords_nonzero = np.argwhere(comps > 0)
-             if coords_nonzero.size == 0:
-                 raise ValueError("No valid components found in the volume after processing.")
-             from scipy.spatial.distance import cdist
-             distances = cdist([soma_xyz], coords_nonzero)
-             nearest_idx = np.argmin(distances)
-             nearest_coord = tuple(coords_nonzero[nearest_idx])
-             cid = comps[nearest_coord]
-             print(f"Using nearest component {cid} at {nearest_coord} instead.")
-             if cid == 0:
-                  raise ValueError("Clicked voxel isn't soma/dendrite, and failed to find a nearby component!")
+        original_label = int(vol[soma_xyz])
+        if original_label in foreground_set:
+            print(f"Warning: Clicked voxel {soma_xyz} had label {original_label} but was not found after processing. It might be too small or disconnected after morphological closing.")
+            coords_nonzero = np.argwhere(comps > 0)
+            if coords_nonzero.size == 0:
+                raise ValueError("No valid components found in the volume after processing.")
+            from scipy.spatial.distance import cdist
+            distances = cdist([soma_xyz], coords_nonzero)
+            nearest_idx = np.argmin(distances)
+            nearest_coord = tuple(coords_nonzero[nearest_idx])
+            cid = comps[nearest_coord]
+            print(f"Using nearest component {cid} at {nearest_coord} instead.")
+            if cid == 0:
+                raise ValueError("Clicked voxel isn't soma/dendrite, and failed to find a nearby component!")
         else:
-             raise ValueError(f"Clicked voxel {soma_xyz} isn't soma(2) or dendrite(1), it's {original_label}!")
+            raise ValueError(
+                f"Clicked voxel {soma_xyz} isn't in soma {sorted(soma_set)} or dendrite {sorted(dendrite_set)} labels, it's {original_label}!"
+            )
 
-    mask = comps == cid
-    out = np.zeros_like(vol, dtype=np.uint8)
-    out[mask & (vol == 1)] = 1
-    out[mask & (vol == 2)] = 2
-    
-    if vol[soma_xyz] == 2 and out[soma_xyz] != 2:
-       print(f"Warning: Original soma voxel at {soma_xyz} was lost during isolation. Re-adding it.")
-       out[soma_xyz] = 2
+    # Restrict the chosen component back to original-foreground voxels (strips closing-added bg).
+    mask = (comps == cid) & foreground_mask
+    out = np.zeros_like(vol, dtype=vol.dtype)
+    out[mask] = vol[mask]
+
+    if int(vol[soma_xyz]) in soma_set and int(out[soma_xyz]) not in soma_set:
+        print(f"Warning: Original soma voxel at {soma_xyz} was lost during isolation. Re-adding it.")
+        out[soma_xyz] = vol[soma_xyz]
 
     return out
 
-def skeletonize_swc(label_vol: np.ndarray, swc_path: str, anisotropy: tuple[float, float, float] = (1.0, 1.0, 1.0), dust_threshold: int = 100):
+def skeletonize_swc(
+    label_vol: np.ndarray,
+    swc_path: str,
+    anisotropy: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    dust_threshold: int = 100,
+    soma_labels: Iterable[int] = (2,),
+    dendrite_labels: Iterable[int] = (1,),
+):
     """Skeletonise dendrites + soma and write SWC.
-    
+
     Parameters
     ----------
     label_vol : np.ndarray
@@ -83,13 +110,20 @@ def skeletonize_swc(label_vol: np.ndarray, swc_path: str, anisotropy: tuple[floa
         The anisotropy of the volume (Z, Y, X scale), by default (1.0, 1.0, 1.0)
     dust_threshold : int, optional
         Minimum voxel count for a skeleton component to be kept, by default 100
+    soma_labels : Iterable[int], optional
+        Label values that count as soma, by default (2,).
+    dendrite_labels : Iterable[int], optional
+        Label values that count as dendrite, by default (1,).
     """
-    soma_vox = np.argwhere(label_vol == 2)
+    soma_set = set(soma_labels)
+    dendrite_set = set(dendrite_labels)
+
+    soma_vox = np.argwhere(np.isin(label_vol, list(soma_set)))
     if soma_vox.shape[0] == 0:
-        print("Warning: No soma label (2) found in the isolated volume. Using centroid of dendrites (1) as root.")
-        soma_vox = np.argwhere(label_vol == 1)
+        print(f"Warning: No soma label {sorted(soma_set)} found in the isolated volume. Using centroid of dendrites {sorted(dendrite_set)} as root.")
+        soma_vox = np.argwhere(np.isin(label_vol, list(dendrite_set)))
         if soma_vox.shape[0] == 0:
-            print("Warning: No dendrite labels (1) either. Cannot skeletonize.")
+            print(f"Warning: No dendrite labels {sorted(dendrite_set)} either. Cannot skeletonize.")
             with open(swc_path, 'w') as f:
                 f.write("# No segments found to skeletonize\n")
             return
